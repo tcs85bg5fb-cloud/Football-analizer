@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Check stored credentials
+      - name: Check production request compatibility
         env:
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
         run: |
@@ -27,7 +27,7 @@ jobs:
               def redirect_request(self, *args, **kwargs):
                   return None
 
-          password = os.environ.get("ADMIN_PASSWORD", "")
+          password = os.environ.get("ADMIN_PASSWORD", "").strip()
           if not password:
               raise SystemExit("FAIL: missing secret")
 
@@ -37,25 +37,59 @@ jobs:
 
           base = "https://football-analyzer.2w77ywngkv.workers.dev"
           opener = urllib.request.build_opener(NoRedirect())
+
+          targets = [
+              (
+                  "/admin/sync/status",
+                  "Football-Analyzer-Cloud-Odds-Sync/1.0"
+              ),
+              (
+                  "/admin/analysis-sync/status",
+                  "Football-Analyzer-Analysis-Local/4.2"
+              )
+          ]
+
           failed = False
 
-          for path in [
-              "/admin/sync/status",
-              "/admin/analysis-sync/status"
-          ]:
+          for path, agent in targets:
               req = urllib.request.Request(
                   base + path,
-                  headers={"Authorization": "Basic " + token}
+                  headers={
+                      "Authorization": "Basic " + token,
+                      "Accept": "application/json",
+                      "User-Agent": agent
+                  }
               )
+
               try:
                   with opener.open(req, timeout=30) as r:
                       status = r.status
+                      content_type = r.headers.get_content_type()
+                      detail = "OK"
               except urllib.error.HTTPError as e:
                   status = e.code
+                  content_type = e.headers.get_content_type()
+                  body = e.read(4096).decode(
+                      "utf-8", errors="replace"
+                  ).lower()
+
+                  if "1020" in body:
+                      detail = "Possible Cloudflare 1020"
+                  elif "1010" in body:
+                      detail = "Possible Cloudflare 1010"
+                  elif "challenge" in body:
+                      detail = "Possible security challenge"
+                  elif "autoryzacja wymagana" in body:
+                      detail = "Application authorization required"
+                  else:
+                      detail = "Unclassified HTTP error"
+
               except Exception:
                   status = "REQUEST FAILED"
+                  content_type = "unknown"
+                  detail = "Connection error"
 
-              print(path, status)
+              print(path, status, content_type, detail)
               failed |= status != 200
 
           raise SystemExit(1 if failed else 0)
