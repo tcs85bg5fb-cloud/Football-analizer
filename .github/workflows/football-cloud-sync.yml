@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "data = API-Football; discovery = OddsPAPI + Superbet; odds = Superbet only; all = everything"
+        description: "data = API-Football; discovery = gated OddsPAPI + Superbet; odds = Superbet only; all = data + odds, with discovery only when enabled"
         required: true
         default: "all"
         type: choice
@@ -19,7 +19,7 @@ on:
     - cron: "17 1,9,17 * * *"
 
     # OddsPAPI discovery -> Superbet -> model: 1x dziennie (UTC)
-    # Przy ~6 requestach / run to ok. 180 requestów / miesiąc.
+    # Paid discovery requires explicit repository variable true and active D1 budget.
     - cron: "47 2 * * *"
 
     # Superbet Direct -> model: 3x dziennie, bez OddsPAPI
@@ -54,6 +54,8 @@ jobs:
       - name: Decide mode
         id: mode
         shell: bash
+        env:
+          DISCOVERY_ENABLED: ${{ vars.FOOTBALL_ODDSPAPI_DISCOVERY_ENABLED }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             MODE="${{ inputs.mode }}"
@@ -65,10 +67,25 @@ jobs:
             MODE="odds"
           fi
 
+          if [[ "$DISCOVERY_ENABLED" == "true" ]]; then
+            ENABLED=true
+          else
+            ENABLED=false
+          fi
+
+          if [[ "$ENABLED" == "false" && "$MODE" == "discovery" ]]; then
+            echo "Paid discovery disabled; discovery run skipped."
+            MODE="skip"
+          elif [[ "$ENABLED" == "false" && "$MODE" == "all" ]]; then
+            echo "Paid discovery disabled; all mode uses data and Superbet Direct only."
+          fi
+
+          echo "discovery_enabled=$ENABLED" >> "$GITHUB_OUTPUT"
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
           echo "Mode: $MODE"
 
       - name: Validate secrets
+        if: steps.mode.outputs.mode != 'skip'
         shell: bash
         run: |
           test -n "$ADMIN_PASSWORD" || (echo "Missing GitHub secret ADMIN_PASSWORD" && exit 2)
@@ -88,13 +105,13 @@ jobs:
             --pause 1.25
 
       - name: OddsPAPI discovery -> Superbet Direct -> model
-        if: steps.mode.outputs.mode == 'discovery' || steps.mode.outputs.mode == 'all'
+        if: steps.mode.outputs.discovery_enabled == 'true' && (steps.mode.outputs.mode == 'discovery' || steps.mode.outputs.mode == 'all')
         run: |
           python automation/run-football-odds-cloud.py \
             --workers 2
 
       - name: Superbet Direct -> model (no OddsPAPI request)
-        if: steps.mode.outputs.mode == 'odds'
+        if: steps.mode.outputs.mode == 'odds' || (steps.mode.outputs.mode == 'all' && steps.mode.outputs.discovery_enabled != 'true')
         run: |
           python automation/run-football-odds-cloud.py \
             --skip-discovery \
