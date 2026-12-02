@@ -1,0 +1,62 @@
+name: Football Auth Check
+
+on:
+  push:
+    branches:
+      - diagnostic/football-auth-check-20261202
+
+permissions:
+  contents: read
+
+jobs:
+  auth-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check stored credentials
+        env:
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import base64
+          import urllib.request
+          import urllib.error
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          password = os.environ.get("ADMIN_PASSWORD", "")
+          if not password:
+              raise SystemExit("FAIL: missing secret")
+
+          token = base64.b64encode(
+              ("admin:" + password).encode()
+          ).decode()
+
+          base = "https://football-analyzer.2w77ywngkv.workers.dev"
+          opener = urllib.request.build_opener(NoRedirect())
+          failed = False
+
+          for path in [
+              "/admin/sync/status",
+              "/admin/analysis-sync/status"
+          ]:
+              req = urllib.request.Request(
+                  base + path,
+                  headers={"Authorization": "Basic " + token}
+              )
+              try:
+                  with opener.open(req, timeout=30) as r:
+                      status = r.status
+              except urllib.error.HTTPError as e:
+                  status = e.code
+              except Exception:
+                  status = "REQUEST FAILED"
+
+              print(path, status)
+              failed |= status != 200
+
+          raise SystemExit(1 if failed else 0)
+          PY
