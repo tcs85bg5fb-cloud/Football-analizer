@@ -16,14 +16,14 @@ on:
 
   schedule:
     # API-Football -> D1: 3x dziennie (UTC)
-    - cron: "17 1,9,17 * * *"
+    - cron: "23 1,9,17 * * *"
 
     # OddsPAPI discovery -> Superbet -> model: 1x dziennie (UTC)
     # Paid discovery requires explicit repository variable true and active D1 budget.
-    - cron: "47 2 * * *"
+    - cron: "53 2 * * *"
 
     # Superbet Direct -> model: 3x dziennie, bez OddsPAPI
-    - cron: "17 5,13,21 * * *"
+    - cron: "23 5,13,21 * * *"
 
 concurrency:
   group: football-analyzer-cloud-sync
@@ -59,9 +59,9 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             MODE="${{ inputs.mode }}"
-          elif [[ "${{ github.event.schedule }}" == "17 1,9,17 * * *" ]]; then
+          elif [[ "${{ github.event.schedule }}" == "23 1,9,17 * * *" ]]; then
             MODE="data"
-          elif [[ "${{ github.event.schedule }}" == "47 2 * * *" ]]; then
+          elif [[ "${{ github.event.schedule }}" == "53 2 * * *" ]]; then
             MODE="discovery"
           else
             MODE="odds"
