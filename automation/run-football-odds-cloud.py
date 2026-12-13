@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from football_odds_reporting import classify_result, new_direct, add_outcome, write_report, coverage_status
 
 WORKER_DEFAULT = "https://football-analyzer.2w77ywngkv.workers.dev"
 MAX_WORKERS_DEFAULT = 2
@@ -24,6 +25,12 @@ def now_iso() -> str:
 def auth_header(password: str) -> str:
     token = base64.b64encode(f"admin:{password}".encode("utf-8")).decode("ascii")
     return f"Basic {token}"
+
+
+class WorkerHttpError(RuntimeError):
+    def __init__(self, status, detail):
+        self.status = status
+        super().__init__(f"Worker HTTP {status}: {detail}")
 
 
 def request_json(
@@ -58,6 +65,8 @@ def request_json(
             body = json.loads(raw) if raw else {}
             if not isinstance(body, dict):
                 raise RuntimeError(f"Nieoczekiwana odpowiedź Worker: {type(body).__name__}")
+            if body.get("ok") is not True:
+                raise RuntimeError("Worker did not acknowledge operation")
             return body
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
@@ -66,7 +75,7 @@ def request_json(
         except Exception:
             body = {"error": raw or str(exc)}
         detail = body.get("error") if isinstance(body, dict) else body
-        raise RuntimeError(f"Worker HTTP {exc.code}: {detail or body}") from exc
+        raise WorkerHttpError(exc.code, detail or body) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Worker: błąd połączenia: {exc}") from exc
 
@@ -103,7 +112,7 @@ def run_one_fixture(base: str, password: str, run_id: str, fixture: dict):
                 payload={"run_id": run_id, "fixture_id": fixture_id},
                 timeout=180,
             )
-            result = body.get("result") or {}
+            result = body.get("result")
             return fixture, result, retries
         except Exception as exc:
             if not is_d1_overloaded(exc) or attempt >= len(D1_OVERLOAD_RETRY_DELAYS):
@@ -139,6 +148,7 @@ def main() -> int:
     parser.add_argument("--skip-discovery", action="store_true")
     parser.add_argument("--workers", type=int, default=MAX_WORKERS_DEFAULT)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--report", default="football-odds-sync-report.json")
     args = parser.parse_args()
 
     password = os.getenv("ADMIN_PASSWORD", "").strip()
@@ -163,48 +173,37 @@ def main() -> int:
     print(f"Wątki:     {workers}")
     print()
 
-    # Normalizuje też wygasły lock po poprzednim runie.
-    status = request_json(args.base, password, "/admin/sync/status", timeout=60)
-    state = status.get("state") or {}
-    if state.get("status") == "RUNNING":
-        print("SKIP: inna sesja odświeżania jest aktywna.")
-        print(f"run_id={state.get('run_id')}")
-        return 0
-
-    started = request_json(
-        args.base,
-        password,
-        "/admin/sync/start",
-        method="POST",
-        payload={},
-        timeout=60,
-    )
-    run_id = str(started.get("run_id") or "")
-    if not run_id:
-        print("BŁĄD: Worker nie zwrócił run_id.")
-        return 1
-
     summary = {
-        "source": "github-actions-cloud",
-        "started_at": started_at,
-        "run_id": run_id,
-        "discovery": None,
-        "targets": {},
-        "direct": {
-            "requested": 0,
-            "ok": 0,
-            "skipped": 0,
-            "snapshot_skips": 0,
-            "errors": 0,
-            "quotes": 0,
-            "predictions": 0,
-            "shadow_predictions": 0,
-            "d1_retries": 0,
-            "d1_recovered": 0,
-        },
-        "skip_samples": [],
-        "error_samples": [],
+        "source": "github-actions-cloud", "mode": "odds" if args.skip_discovery else "discovery",
+        "started_at": started_at, "run_id": None, "discovery": None, "targets": {},
+        "direct": new_direct(), "skip_samples": [], "error_samples": [],
     }
+
+    def early(outcome, code):
+        write_report(args.report, summary, outcome, now_iso(), False)
+        print(f"RUN_REPORT | execution={outcome} | coverage=NOT_CONFIRMED")
+        return code
+
+    try:
+        # Atomic start is authoritative; status read retained for compatibility with old Worker.
+        status = request_json(args.base, password, "/admin/sync/status", timeout=60)
+        if (status.get("state") or {}).get("status") == "RUNNING":
+            print("SKIP: inna sesja odświeżania jest aktywna.")
+            return early("LOCK_BUSY", 0)
+        try:
+            started = request_json(args.base, password, "/admin/sync/start",
+                                   method="POST", payload={}, timeout=60)
+        except WorkerHttpError as exc:
+            if exc.status == 409:
+                return early("LOCK_BUSY", 0)
+            raise
+        run_id = started.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise RuntimeError("Worker nie zwrócił run_id.")
+        summary["run_id"] = run_id
+    except Exception as exc:
+        print(f"BŁĄD rozpoczęcia: {type(exc).__name__}")
+        return early("START_ERROR", 1)
 
     finish_status = "OK"
     finish_error = None
@@ -263,29 +262,17 @@ def main() -> int:
                     label = f"{fixture.get('home', '?')} - {fixture.get('away', '?')}"
                     try:
                         _, result, d1_retries = future.result()
-                        summary["direct"]["d1_retries"] += int(d1_retries or 0)
-                        if d1_retries:
-                            summary["direct"]["d1_recovered"] += 1
-
-                        if result.get("skipped"):
-                            summary["direct"]["skipped"] += 1
-                        else:
-                            summary["direct"]["ok"] += 1
-                            summary["direct"]["quotes"] += int(result.get("quotes") or 0)
-                            model = result.get("model") or {}
-                            summary["direct"]["predictions"] += int(model.get("saved_predictions") or 0)
-                            summary["direct"]["shadow_predictions"] += int(
-                                model.get("shadow_v4_saved_predictions") or 0
-                            )
+                        outcome = classify_result(result, int(fixture["fixture_id"]))
+                        add_outcome(summary["direct"], outcome, d1_retries)
                         print(
-                            f"  [{done}/{len(fixtures)}] OK {label} | "
-                            f"quotes={result.get('quotes', 0)}"
+                            f"  [{done}/{len(fixtures)}] {outcome['category']} {label} | "
+                            f"quotes={outcome['quotes']} | predictions={outcome['predictions']}"
+                            + (f" | reason={outcome['reason']}" if outcome["reason"] else "")
                             + (f" | D1 retry={d1_retries}" if d1_retries else "")
                         )
                     except Exception as exc:
                         if is_expected_superbet_skip(exc):
-                            summary["direct"]["skipped"] += 1
-                            summary["direct"]["snapshot_skips"] += 1
+                            add_outcome(summary["direct"], {"category": "skipped", "reason": "NO_MARKET_SNAPSHOT"})
                             if len(summary["skip_samples"]) < 10:
                                 summary["skip_samples"].append(
                                     {
@@ -300,7 +287,7 @@ def main() -> int:
                             )
                             continue
 
-                        summary["direct"]["errors"] += 1
+                        add_outcome(summary["direct"], {"category": "error"})
                         if len(summary["error_samples"]) < 10:
                             summary["error_samples"].append(
                                 {
@@ -311,7 +298,7 @@ def main() -> int:
                             )
                         print(f"  [{done}/{len(fixtures)}] BŁĄD {label} | {exc}")
 
-        if summary["direct"]["errors"]:
+        if summary["direct"]["errors"] or sum(summary["direct"]["categories"].values()) != summary["direct"]["requested"]:
             finish_status = "ERROR"
             finish_error = f"Superbet/model errors: {summary['direct']['errors']}"
 
@@ -322,9 +309,11 @@ def main() -> int:
         print(f"BŁĄD KRYTYCZNY: {exc}")
 
     summary["finished_at"] = now_iso()
+    summary["coverage"] = coverage_status(summary["direct"])
+    finish_acknowledged = False
 
     try:
-        request_json(
+        finished = request_json(
             args.base,
             password,
             "/admin/sync/finish",
@@ -337,6 +326,9 @@ def main() -> int:
             },
             timeout=60,
         )
+        if finished.get("status") != finish_status:
+            raise RuntimeError("Worker finish status mismatch")
+        finish_acknowledged = True
     except Exception as exc:
         print(f"UWAGA: nie udało się zamknąć sesji: {exc}")
         if finish_status == "OK":
@@ -358,6 +350,8 @@ def main() -> int:
     )
     print("=" * 100)
 
+    report = write_report(args.report, summary, finish_status, now_iso(), finish_acknowledged)
+    print(f"RUN_REPORT | execution={report['execution']} | coverage={report['coverage']} | categories={json.dumps(summary['direct']['categories'], sort_keys=True)}")
     return 0 if finish_status == "OK" else 1
 
 
